@@ -104,9 +104,9 @@ object WarezApiClient {
                     }
 
                     totalPaginas = json.optInt("pagesQuantity", 1).coerceAtLeast(1)
-                    if (paginaAtual > 50) break
                 }
 
+                if (paginaAtual > 50) break
                 paginaAtual++
             }
 
