@@ -2,10 +2,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission
+        android:name="android.permission.INTERNET" />
+
+    <uses-permission
         android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:allowBackup="true"
+        android:enableOnBackInvokedCallback="true"
         android:label="RGB Play Gestão"
         android:icon="@drawable/icone_rgb"
         android:roundIcon="@drawable/icone_rgb"
