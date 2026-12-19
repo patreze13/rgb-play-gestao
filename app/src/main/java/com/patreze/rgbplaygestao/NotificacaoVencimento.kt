@@ -1,10 +1,13 @@
 package com.patreze.rgbplaygestao
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 
 object NotificacaoVencimento {
 
@@ -37,6 +40,16 @@ object NotificacaoVencimento {
         context: Context,
         mensagem: String
     ) {
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val permissao = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+            if (permissao != PackageManager.PERMISSION_GRANTED) {
+                return
+            }
+        }
 
         criarCanal(context)
 

@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ContentValues
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -20,17 +19,17 @@ import android.text.InputFilter
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import org.json.JSONArray
-import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -39,30 +38,25 @@ import java.util.Stack
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-data class Cliente(
-    var nome: String,
-    var contato: String,
-    var dia: Int,
-    var ultimoMesPago: String = "" // Formato "yyyy-MM" (ex: "2026-08")
+private class ReferenciaCliente(
+    var apiId: Long?,
+    var nome: String
 )
-
-enum class StatusVencimento {
-    VENCIDO,
-    PROXIMO,
-    EM_DIA
-}
 
 class MainActivity : Activity() {
 
     private val preferencias by lazy {
-        getSharedPreferences("rgb_play_gestao", Context.MODE_PRIVATE)
+        ClienteStorage.prefs(this)
     }
 
+    private val executor = Executors.newSingleThreadExecutor()
     private val CODIGO_SELECIONAR_BACKUP = 1001
     private val CODIGO_PERMISSAO_NOTIFICACAO = 1002
 
     private val pilhaTelas = Stack<() -> Unit>()
     private var navegandoVoltar = false
+    private var callbackVoltarModerno: OnBackInvokedCallback? = null
+    private var callbackVoltarRegistrado = false
 
     // Cores Dark
     private val fundoCard = Color.rgb(20, 20, 22)
@@ -77,10 +71,55 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        configurarCallbackVoltarModerno()
         solicitarPermissaoNotificacao()
         agendarNotificacoesVencimento()
 
         mostrarInicio()
+    }
+
+    override fun onDestroy() {
+        desregistrarCallbackVoltarModerno()
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun configurarCallbackVoltarModerno() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            callbackVoltarModerno = OnBackInvokedCallback {
+                voltarTela()
+            }
+        }
+    }
+
+    private fun atualizarCallbackVoltarModerno() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val callback = callbackVoltarModerno ?: return
+            val deveRegistrar = pilhaTelas.size > 1
+            if (deveRegistrar && !callbackVoltarRegistrado) {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback
+                )
+                callbackVoltarRegistrado = true
+            } else if (!deveRegistrar && callbackVoltarRegistrado) {
+                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+                callbackVoltarRegistrado = false
+            }
+        }
+    }
+
+    private fun desregistrarCallbackVoltarModerno() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && callbackVoltarRegistrado) {
+            val callback = callbackVoltarModerno
+            if (callback != null) {
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+                } catch (_: Exception) {
+                }
+            }
+            callbackVoltarRegistrado = false
+        }
     }
 
     private fun navegarPara(acao: () -> Unit) {
@@ -88,6 +127,7 @@ class MainActivity : Activity() {
             pilhaTelas.push(acao)
         }
         navegandoVoltar = false
+        atualizarCallbackVoltarModerno()
         acao()
     }
 
@@ -96,24 +136,25 @@ class MainActivity : Activity() {
             pilhaTelas.pop()
             val telaAnterior = pilhaTelas.peek()
             navegandoVoltar = true
+            atualizarCallbackVoltarModerno()
             telaAnterior.invoke()
+            navegandoVoltar = false
         } else {
             finish()
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+    @Deprecated("Compatibilidade com Android 12 e anteriores")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (pilhaTelas.size > 1) {
             voltarTela()
-            return true
+        } else {
+            super.onBackPressed()
         }
-        return super.dispatchKeyEvent(event)
     }
 
-    @Deprecated("Compatibilidade")
-    override fun onBackPressed() {
-        voltarTela()
-    }
+    private fun atividadeAtiva(): Boolean = !isFinishing && !isDestroyed
 
     private fun solicitarPermissaoNotificacao() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -142,117 +183,22 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun carregarClientes(): MutableList<Cliente> {
-        val lista = mutableListOf<Cliente>()
-        val texto = preferencias.getString("clientes", "[]") ?: "[]"
-        try {
-            val array = JSONArray(texto)
-            for (i in 0 until array.length()) {
-                val objeto = array.getJSONObject(i)
-                lista.add(
-                    Cliente(
-                        nome = objeto.optString("nome"),
-                        contato = objeto.optString("contato"),
-                        dia = objeto.optInt("dia"),
-                        ultimoMesPago = objeto.optString("ultimoMesPago", "")
-                    )
-                )
-            }
-        } catch (_: Exception) {
-        }
-        return lista
-    }
+    private fun carregarClientes(): MutableList<Cliente> = ClienteStorage.carregarClientes(this)
 
-    private fun salvarClientes(clientes: List<Cliente>) {
-        val array = JSONArray()
-        clientes.forEach { cliente ->
-            val objeto = JSONObject().apply {
-                put("nome", cliente.nome)
-                put("contato", cliente.contato)
-                put("dia", cliente.dia)
-                put("ultimoMesPago", cliente.ultimoMesPago)
-            }
-            array.put(objeto)
-        }
-        preferencias.edit().putString("clientes", array.toString()).apply()
-    }
+    private fun salvarClientes(clientes: List<Cliente>) = ClienteStorage.salvarClientes(this, clientes)
 
-    // ============================================================
-    // CÁLCULO BASEADO NO ÚLTIMO MÊS PAGO (MANUAL)
-    // ============================================================
+    private fun obterVencimentoPendente(cliente: Cliente): Calendar? =
+        VencimentoUtils.obterVencimentoPendente(cliente)
 
-    private fun obterVencimentoPendente(cliente: Cliente): Calendar {
-        val hoje = Calendar.getInstance().inicioDoDia()
+    private fun obterStatus(dias: Long): StatusVencimento = VencimentoUtils.obterStatus(dias)
 
-        if (cliente.ultimoMesPago.isNotEmpty()) {
-            val partes = cliente.ultimoMesPago.split("-")
-            if (partes.size == 2) {
-                val anoPago = partes[0].toIntOrNull()
-                val mesPago = partes[1].toIntOrNull()
+    private fun diasAte(calendario: Calendar): Long = VencimentoUtils.diasAte(calendario)
 
-                if (anoPago != null && mesPago != null) {
-                    val cal = Calendar.getInstance().apply {
-                        set(anoPago, mesPago - 1, 1, 0, 0, 0)
-                        set(Calendar.MILLISECOND, 0)
-                        add(Calendar.MONTH, 1) // O pendente é o mês seguinte ao que foi quitado
-                        val ultDia = getActualMaximum(Calendar.DAY_OF_MONTH)
-                        set(Calendar.DAY_OF_MONTH, minOf(cliente.dia, ultDia))
-                    }
-                    return cal
-                }
-            }
-        }
+    private fun formatarData(calendario: Calendar): String = VencimentoUtils.formatarData(calendario)
 
-        // Se nunca registrou pagamento, assume o mês corrente
-        val calAtual = Calendar.getInstance().apply {
-            set(hoje.get(Calendar.YEAR), hoje.get(Calendar.MONTH), 1, 0, 0, 0)
-            set(Calendar.MILLISECOND, 0)
-            val ultDia = getActualMaximum(Calendar.DAY_OF_MONTH)
-            set(Calendar.DAY_OF_MONTH, minOf(cliente.dia, ultDia))
-        }
-        return calAtual
-    }
+    private fun formatarDiaMes(calendario: Calendar): String = VencimentoUtils.formatarDiaMes(calendario)
 
-    private fun obterStatus(dias: Long): StatusVencimento {
-        return when {
-            dias < 0L -> StatusVencimento.VENCIDO
-            dias in 0L..3L -> StatusVencimento.PROXIMO
-            else -> StatusVencimento.EM_DIA
-        }
-    }
-
-    private fun diasAte(calendario: Calendar): Long {
-        val hoje = Calendar.getInstance().inicioDoDia()
-        val data = (calendario.clone() as Calendar).inicioDoDia()
-        return (data.timeInMillis - hoje.timeInMillis) / (1000L * 60L * 60L * 24L)
-    }
-
-    private fun Calendar.inicioDoDia(): Calendar {
-        return (clone() as Calendar).apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-    }
-
-    private fun formatarData(calendario: Calendar): String {
-        return SimpleDateFormat("dd/MM/yyyy", Locale("pt", "BR")).format(calendario.time)
-    }
-
-    private fun formatarDiaMes(calendario: Calendar): String {
-        return SimpleDateFormat("dd/MM", Locale("pt", "BR")).format(calendario.time)
-    }
-
-    private fun formatarNomeMes(chaveAnoMes: String): String {
-        if (chaveAnoMes.isEmpty()) return "Nenhum registrado"
-        val partes = chaveAnoMes.split("-")
-        if (partes.size != 2) return chaveAnoMes
-        val cal = Calendar.getInstance().apply {
-            set(partes[0].toInt(), partes[1].toInt() - 1, 1)
-        }
-        return SimpleDateFormat("MMMM / yyyy", Locale("pt", "BR")).format(cal.time).replaceFirstChar { it.uppercase() }
-    }
+    private fun formatarNomeMes(chaveAnoMes: String): String = VencimentoUtils.formatarNomeMes(chaveAnoMes)
 
     private fun obterFundoComTextura(): GradientDrawable {
         return GradientDrawable(
@@ -403,6 +349,7 @@ class MainActivity : Activity() {
     private fun mostrarInicio() {
         pilhaTelas.clear()
         pilhaTelas.push { mostrarInicio() }
+        atualizarCallbackVoltarModerno()
 
         val tela = criarBase()
         val conteudo = criarBase().apply {
@@ -414,24 +361,93 @@ class MainActivity : Activity() {
         conteudo.addView(espaco(6))
 
         conteudo.addView(
-            botao("ADICIONAR CLIENTE", vermelho, 64, 15f) {
+            botao("ADICIONAR CLIENTE", vermelho, 62, 15f) {
                 navegarPara { mostrarAdicionarCliente() }
             }
         )
 
         conteudo.addView(
-            botao("VER CLIENTES", verde, 64, 15f) {
+            botao("VER CLIENTES", verde, 62, 15f) {
                 navegarPara { mostrarClientes() }
             }
         )
 
         conteudo.addView(
-            botao("PRÓXIMOS VENCIMENTOS", azul, 64, 15f) {
+            botao("PRÓXIMOS VENCIMENTOS", azul, 62, 15f) {
                 navegarPara { mostrarProximosVencimentos() }
             }
         )
 
-        conteudo.addView(espaco(12))
+        conteudo.addView(espaco(8))
+
+        val tokenConfigurado = ClienteStorage.obterToken(this).isNotEmpty()
+        val containerApi = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val btnSync = TextView(this).apply {
+            text = "SINCRONIZAR PAINEL"
+            textSize = 12f
+            setTextColor(branco)
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(8, dp(12), 8, dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(18, 18, 20))
+                setStroke(dp(1), azul)
+                cornerRadius = dp(14).toFloat()
+            }
+            setOnClickListener {
+                sincronizarComPainel { mostrarInicio() }
+            }
+        }
+        containerApi.addView(
+            btnSync,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            }
+        )
+
+        val btnConfigApi = TextView(this).apply {
+            text = if (tokenConfigurado) "API: CONFIGURADA" else "CONFIGURAR API"
+            textSize = 12f
+            setTextColor(if (tokenConfigurado) verde else branco)
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(8, dp(12), 8, dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(18, 18, 20))
+                setStroke(dp(1), if (tokenConfigurado) verde else cinzaBorda)
+                cornerRadius = dp(14).toFloat()
+            }
+            setOnClickListener { abrirConfiguracaoApi { mostrarInicio() } }
+        }
+        containerApi.addView(
+            btnConfigApi,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(6)
+            }
+        )
+
+        conteudo.addView(containerApi)
+
+        val ultimaSync = ClienteStorage.obterUltimaSincronizacao(this)
+        if (ultimaSync > 0L) {
+            val txtSync = TextView(this).apply {
+                text = "Última sincronização: ${VencimentoUtils.formatarDataHora(ultimaSync)}"
+                textSize = 11f
+                setTextColor(cinza)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
+            }
+            conteudo.addView(txtSync)
+        }
+
+        conteudo.addView(espaco(10))
 
         val containerBackup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -483,6 +499,154 @@ class MainActivity : Activity() {
 
         val scroll = criarAreaCentral(conteudo)
         adicionarNaTela(tela, scroll)
+    }
+
+    private fun criarDialogProgresso(mensagem: String): AlertDialog {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(22), dp(18), dp(22), dp(18))
+            setBackgroundColor(fundoCard)
+        }
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+        }
+        val txt = TextView(this).apply {
+            text = mensagem
+            textSize = 14f
+            setTextColor(branco)
+            setPadding(dp(16), 0, 0, 0)
+        }
+        layout.addView(spinner)
+        layout.addView(txt)
+        return AlertDialog.Builder(this)
+            .setView(layout)
+            .setCancelable(false)
+            .create()
+    }
+
+    private fun abrirConfiguracaoApi(aoSalvar: (() -> Unit)? = null) {
+        val tokenAtual = ClienteStorage.obterToken(this)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+            setBackgroundColor(fundoCard)
+        }
+
+        val infoUrl = TextView(this).apply {
+            text = "Servidor: ${WarezApiClient.BASE_URL}\n\n" +
+                "Cole o Bearer Token ou API Key (wz_...) do painel Warez. " +
+                "O token é armazenado apenas localmente neste aparelho."
+            textSize = 13f
+            setTextColor(cinza)
+            setPadding(0, 0, 0, dp(12))
+        }
+        container.addView(infoUrl)
+
+        val campoToken = EditText(this).apply {
+            hint = "Cole seu token Bearer aqui"
+            setHintTextColor(ColorStateList.valueOf(Color.rgb(120, 120, 125)))
+            setTextColor(branco)
+            textSize = 14f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(tokenAtual)
+            setSelection(tokenAtual.length)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(fundoCampo)
+                setStroke(1, cinzaBorda)
+                cornerRadius = dp(12).toFloat()
+            }
+        }
+        container.addView(
+            campoToken,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val chkMostrar = CheckBox(this).apply {
+            text = "Mostrar token"
+            setTextColor(cinza)
+            setPadding(0, dp(8), 0, 0)
+            setOnCheckedChangeListener { _, checked ->
+                val cursor = campoToken.selectionEnd
+                campoToken.inputType = if (checked) {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                } else {
+                    InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+                campoToken.setSelection(cursor.coerceIn(0, campoToken.text.length))
+            }
+        }
+        container.addView(chkMostrar)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Configurar API Warez")
+            .setView(container)
+            .setPositiveButton("SALVAR") { _, _ ->
+                val digitado = ClienteStorage.sanitizarToken(campoToken.text.toString())
+                if (digitado.isEmpty()) {
+                    Toast.makeText(this, "Informe um token válido.", Toast.LENGTH_SHORT).show()
+                } else {
+                    ClienteStorage.salvarToken(this, digitado)
+                    Toast.makeText(this, "Token salvo com sucesso!", Toast.LENGTH_SHORT).show()
+                    aoSalvar?.invoke()
+                }
+            }
+            .setNegativeButton("CANCELAR", null)
+
+        if (tokenAtual.isNotEmpty()) {
+            builder.setNeutralButton("LIMPAR TOKEN") { _, _ ->
+                ClienteStorage.limparToken(this)
+                Toast.makeText(this, "Token removido.", Toast.LENGTH_SHORT).show()
+                aoSalvar?.invoke()
+            }
+        }
+
+        builder.show()
+    }
+
+    private fun sincronizarComPainel(aoConcluir: () -> Unit) {
+        val token = ClienteStorage.obterToken(this)
+        if (token.isEmpty()) {
+            Toast.makeText(this, "Configure o token Bearer da API primeiro.", Toast.LENGTH_LONG).show()
+            abrirConfiguracaoApi { sincronizarComPainel(aoConcluir) }
+            return
+        }
+
+        val dialogo = criarDialogProgresso("Sincronizando clientes com o painel Warez...")
+        dialogo.show()
+
+        executor.execute {
+            val resultado = WarezApiClient.buscarClientesAtivos(token)
+            runOnUiThread {
+                if (!atividadeAtiva()) return@runOnUiThread
+                try {
+                    dialogo.dismiss()
+                } catch (_: Exception) {
+                }
+
+                when (resultado) {
+                    is ApiResult.Success -> {
+                        val resumo = ClienteStorage.mesclarClientesApi(this, resultado.data)
+                        val msg = "Sincronizado! ${resumo.totalApi} da API " +
+                            "(${resumo.adicionados} novo(s), ${resumo.atualizados} atualizado(s))."
+                        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        aoConcluir()
+                    }
+                    is ApiResult.Error -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("Erro na sincronização")
+                            .setMessage(resultado.message)
+                            .setPositiveButton("OK", null)
+                            .show()
+                    }
+                }
+            }
+        }
     }
 
     private fun exportarBackup() {
@@ -555,8 +719,10 @@ class MainActivity : Activity() {
             val conteudo = contentResolver.openInputStream(uri)?.bufferedReader().use { it?.readText() } ?: ""
             val jsonArray = JSONArray(conteudo)
             if (jsonArray.length() > 0) {
-                preferencias.edit().putString("clientes", conteudo).apply()
-                Toast.makeText(this, "${jsonArray.length()} clientes restaurados com sucesso!", Toast.LENGTH_LONG).show()
+                preferencias.edit().putString(ClienteStorage.KEY_CLIENTES, conteudo).apply()
+                val clientesCarregados = carregarClientes()
+                salvarClientes(clientesCarregados)
+                Toast.makeText(this, "${clientesCarregados.size} clientes restaurados com sucesso!", Toast.LENGTH_LONG).show()
                 mostrarInicio()
             } else {
                 Toast.makeText(this, "Arquivo vazio ou inválido.", Toast.LENGTH_SHORT).show()
@@ -619,7 +785,10 @@ class MainActivity : Activity() {
         return numeros
     }
 
-    private fun mostrarAdicionarCliente(clienteExistente: Cliente? = null) {
+    private fun mostrarAdicionarCliente(
+        clienteExistente: Cliente? = null,
+        referenciaVoltar: ReferenciaCliente? = null
+    ) {
         val editando = clienteExistente != null
         val tela = criarBase()
         val conteudo = criarBase().apply {
@@ -640,7 +809,9 @@ class MainActivity : Activity() {
         if (clienteExistente != null) {
             nome.setText(clienteExistente.nome)
             contato.setText(clienteExistente.contato)
-            dia.setText(clienteExistente.dia.toString())
+            if (clienteExistente.dia in 1..31) {
+                dia.setText(clienteExistente.dia.toString())
+            }
         }
 
         val paramsCampo = LinearLayout.LayoutParams(
@@ -688,14 +859,20 @@ class MainActivity : Activity() {
                     }
 
                     // No cadastro novo hoje, o mês atual já conta como pago (adesão inicial)
-                    val mesAtualQuitado = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
+                    val mesAtualQuitado = VencimentoUtils.mesAtualChave()
                     clientes.add(Cliente(nomeTexto, contatoTexto, diaNumero, ultimoMesPago = mesAtualQuitado))
                 } else {
-                    val cliente = clientes.find { it.nome == clienteExistente!!.nome }
+                    val alvo = clienteExistente!!
+                    val cliente = clientes.find {
+                        (alvo.apiId != null && it.apiId == alvo.apiId) ||
+                            it.nome.equals(alvo.nome, ignoreCase = true)
+                    }
                     if (cliente != null) {
                         cliente.nome = nomeTexto
                         cliente.contato = contatoTexto
                         cliente.dia = diaNumero
+                        referenciaVoltar?.nome = nomeTexto
+                        referenciaVoltar?.apiId = cliente.apiId
                     }
                 }
 
@@ -724,13 +901,20 @@ class MainActivity : Activity() {
         conteudo.addView(titulo("CLIENTES", 22f))
 
         val todosClientes = carregarClientes()
-        todosClientes.sortBy { obterVencimentoPendente(it).timeInMillis }
+        todosClientes.sortBy { obterVencimentoPendente(it)?.timeInMillis ?: Long.MAX_VALUE }
 
-        val campoBusca = campo("Pesquisar por nome ou contato...").apply {
+        conteudo.addView(
+            botao("SINCRONIZAR PAINEL", azul, 48, 13f) {
+                sincronizarComPainel { mostrarClientes() }
+            }
+        )
+
+        val campoBusca = campo("Pesquisar por nome, usuário ou contato...").apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 dp(48)
             ).apply {
+                topMargin = dp(4)
                 bottomMargin = dp(14)
             }
         }
@@ -752,7 +936,9 @@ class MainActivity : Activity() {
                 todosClientes
             } else {
                 todosClientes.filter {
-                    it.nome.contains(filtro, ignoreCase = true) || it.contato.contains(filtro)
+                    it.nome.contains(filtro, ignoreCase = true) ||
+                        it.username.contains(filtro, ignoreCase = true) ||
+                        it.contato.contains(filtro)
                 }
             }
 
@@ -763,11 +949,12 @@ class MainActivity : Activity() {
 
             filtrados.forEach { cliente ->
                 val pendente = obterVencimentoPendente(cliente)
-                val dias = diasAte(pendente)
-                val status = obterStatus(dias)
+                val dias = pendente?.let { diasAte(it) } ?: Long.MAX_VALUE
+                val status = if (pendente != null) obterStatus(dias) else StatusVencimento.EM_DIA
 
+                val ref = ReferenciaCliente(cliente.apiId, cliente.nome)
                 val card = criarCardRetangular(cliente, pendente, dias, status) {
-                    navegarPara { mostrarDetalhesCliente(cliente) }
+                    navegarPara { mostrarDetalhesClientePorReferencia(ref) }
                 }
 
                 containerLista.addView(
@@ -808,7 +995,7 @@ class MainActivity : Activity() {
     // VENCIDO -> Fundo totalmente vermelho sem borda, texto todo branco
     private fun criarCardRetangular(
         cliente: Cliente,
-        vencimento: Calendar,
+        vencimento: Calendar?,
         dias: Long,
         status: StatusVencimento,
         acao: () -> Unit
@@ -849,8 +1036,21 @@ class MainActivity : Activity() {
             }
             colunaInfo.addView(txtNome)
 
+            val partesSub = mutableListOf<String>()
+            val apiId = cliente.apiId
+            if (apiId != null) {
+                partesSub.add("ID #$apiId")
+            }
+            if (cliente.dia in 1..31) {
+                partesSub.add("Dia ${cliente.dia}")
+            }
+            if (cliente.statusApi == 0) {
+                partesSub.add("Bloqueado")
+            }
+            val subTexto = if (partesSub.isEmpty()) "Sem vencimento" else partesSub.joinToString(" • ")
+
             val txtSub = TextView(context).apply {
-                text = "Todo dia ${cliente.dia}"
+                text = subTexto
                 textSize = 12f
                 setTextColor(if (ehVencido) Color.rgb(240, 240, 240) else cinza)
                 setPadding(0, dp(2), 0, 0)
@@ -865,7 +1065,7 @@ class MainActivity : Activity() {
             }
 
             val txtVenc = TextView(context).apply {
-                text = formatarDiaMes(vencimento)
+                text = if (vencimento != null) formatarDiaMes(vencimento) else "--/--"
                 textSize = 16f
                 setTextColor(branco)
                 typeface = Typeface.DEFAULT_BOLD
@@ -873,6 +1073,7 @@ class MainActivity : Activity() {
             colunaData.addView(txtVenc)
 
             val labelStatus = when {
+                vencimento == null -> "Sem data"
                 ehVencido -> "VENCIDO"
                 dias == 0L -> "Hoje"
                 dias == 1L -> "Amanhã"
@@ -901,12 +1102,11 @@ class MainActivity : Activity() {
 
         conteudo.addView(titulo("PRÓXIMOS VENCIMENTOS", 22f))
 
-        val clientesCriticos = carregarClientes().filter {
-            val dias = diasAte(obterVencimentoPendente(it))
-            dias <= 3L
-        }.sortedBy {
-            obterVencimentoPendente(it).timeInMillis
-        }
+        val clientesCriticos = carregarClientes().mapNotNull { cli ->
+            val pendente = obterVencimentoPendente(cli) ?: return@mapNotNull null
+            val dias = diasAte(pendente)
+            if (dias <= 3L) Triple(cli, pendente, dias) else null
+        }.sortedBy { it.second.timeInMillis }
 
         if (clientesCriticos.isEmpty()) {
             conteudo.addView(
@@ -921,13 +1121,12 @@ class MainActivity : Activity() {
                 )
             }
 
-            clientesCriticos.forEach { cliente ->
-                val pendente = obterVencimentoPendente(cliente)
-                val dias = diasAte(pendente)
+            clientesCriticos.forEach { (cliente, pendente, dias) ->
                 val status = obterStatus(dias)
+                val ref = ReferenciaCliente(cliente.apiId, cliente.nome)
 
                 val card = criarCardRetangular(cliente, pendente, dias, status) {
-                    navegarPara { mostrarDetalhesCliente(cliente) }
+                    navegarPara { mostrarDetalhesClientePorReferencia(ref) }
                 }
 
                 container.addView(
@@ -954,7 +1153,24 @@ class MainActivity : Activity() {
         adicionarNaTela(tela, criarAreaCentral(conteudo))
     }
 
-    private fun mostrarDetalhesCliente(cliente: Cliente) {
+    private fun mostrarDetalhesClientePorReferencia(ref: ReferenciaCliente) {
+        val clientes = carregarClientes()
+        val encontrado = clientes.find {
+            (ref.apiId != null && it.apiId == ref.apiId) ||
+                it.nome.equals(ref.nome, ignoreCase = true)
+        }
+        if (encontrado == null) {
+            Toast.makeText(this, "Cliente não encontrado.", Toast.LENGTH_SHORT).show()
+            voltarTela()
+            return
+        }
+        mostrarDetalhesCliente(encontrado, ref)
+    }
+
+    private fun mostrarDetalhesCliente(
+        cliente: Cliente,
+        referencia: ReferenciaCliente = ReferenciaCliente(cliente.apiId, cliente.nome)
+    ) {
         val tela = criarBase()
         val conteudo = criarBase().apply {
             gravity = Gravity.CENTER_HORIZONTAL
@@ -963,9 +1179,24 @@ class MainActivity : Activity() {
 
         conteudo.addView(titulo(cliente.nome, 22f))
 
+        val apiId = cliente.apiId
+        if (apiId != null) {
+            val statusTextoApi = when (cliente.statusApi) {
+                1 -> "Ativo"
+                0 -> "Bloqueado"
+                else -> "Desconhecido"
+            }
+            val infoPainel = buildString {
+                append("Painel Warez • ID #$apiId")
+                if (cliente.username.isNotEmpty()) append("\nUsuário: ${cliente.username}")
+                append("\nStatus: $statusTextoApi")
+                if (cliente.planName.isNotEmpty()) append("\nPlano: ${cliente.planName}")
+                if (cliente.notes.isNotEmpty()) append("\nObs: ${cliente.notes}")
+            }
+            conteudo.addView(texto(infoPainel, 13f).apply { setTextColor(cinza) })
+        }
+
         val vencimento = obterVencimentoPendente(cliente)
-        val dias = diasAte(vencimento)
-        val ehVencido = dias < 0L
         val contatoExibicao = if (cliente.contato.isEmpty()) "Não informado" else cliente.contato
 
         val contato = TextView(this).apply {
@@ -981,30 +1212,44 @@ class MainActivity : Activity() {
         }
         conteudo.addView(contato)
 
-        conteudo.addView(
-            texto("Dia da contratação\nTodo dia ${cliente.dia}", 14f)
-        )
-
-        val textoStatus = when {
-            ehVencido -> "VENCIDO (${-dias} dias em atraso)"
-            dias == 0L -> "VENCE HOJE"
-            dias == 1L -> "VENCE AMANHÃ"
-            else -> "Faltam $dias dias"
+        if (cliente.dia in 1..31) {
+            conteudo.addView(texto("Dia do vencimento\nTodo dia ${cliente.dia}", 14f))
         }
 
-        conteudo.addView(
-            texto("Vencimento pendente\n${formatarData(vencimento)}\n$textoStatus", 15f)
-        )
+        if (vencimento != null) {
+            val dias = diasAte(vencimento)
+            val ehVencido = dias < 0L
+            val textoStatus = when {
+                ehVencido -> "VENCIDO (${-dias} dias em atraso)"
+                dias == 0L -> "VENCE HOJE"
+                dias == 1L -> "VENCE AMANHÃ"
+                else -> "Faltam $dias dias"
+            }
+            val origem = if (cliente.temExpDateValida()) "Vencimento (Painel Warez)" else "Vencimento pendente"
+            conteudo.addView(texto("$origem\n${formatarData(vencimento)}\n$textoStatus", 15f))
+        } else {
+            conteudo.addView(texto("Vencimento não informado", 15f))
+        }
 
-        conteudo.addView(
-            texto("Último mês pago registrado:\n${formatarNomeMes(cliente.ultimoMesPago)}", 13f)
-        )
+        if (cliente.ultimoMesPago.isNotEmpty() || apiId == null) {
+            conteudo.addView(
+                texto("Último mês pago registrado:\n${formatarNomeMes(cliente.ultimoMesPago)}", 13f)
+            )
+        }
 
         conteudo.addView(espaco(10))
 
+        if (apiId != null) {
+            conteudo.addView(
+                botao("RENOVAR +1 MÊS (PAINEL)", verde, 60, 15f) {
+                    confirmarRenovacaoPainel(cliente, referencia)
+                }
+            )
+        }
+
         conteudo.addView(
             botao("ÚLTIMO MÊS PAGO", azul, 60, 15f) {
-                abrirSeletorUltimoMesPago(cliente)
+                abrirSeletorUltimoMesPago(cliente, referencia)
             }
         )
 
@@ -1018,7 +1263,7 @@ class MainActivity : Activity() {
 
         conteudo.addView(
             botao("EDITAR CLIENTE", cinzaBorda, 60, 15f) {
-                navegarPara { mostrarAdicionarCliente(cliente) }
+                navegarPara { mostrarAdicionarCliente(cliente, referencia) }
             }
         )
 
@@ -1037,7 +1282,83 @@ class MainActivity : Activity() {
         adicionarNaTela(tela, criarAreaCentral(conteudo))
     }
 
-    private fun abrirSeletorUltimoMesPago(cliente: Cliente) {
+    private fun confirmarRenovacaoPainel(cliente: Cliente, referencia: ReferenciaCliente) {
+        val apiId = cliente.apiId ?: return
+        val token = ClienteStorage.obterToken(this)
+        if (token.isEmpty()) {
+            Toast.makeText(this, "Configure o token Bearer da API primeiro.", Toast.LENGTH_LONG).show()
+            abrirConfiguracaoApi { confirmarRenovacaoPainel(cliente, referencia) }
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Renovar +1 mês no painel")
+            .setMessage("Deseja estender o acesso de ${cliente.nome} (ID #$apiId) em +1 mês no painel Warez?")
+            .setNegativeButton("CANCELAR", null)
+            .setPositiveButton("RENOVAR +1 MÊS") { _, _ ->
+                renovarNoPainel(cliente, apiId, token, referencia)
+            }
+            .show()
+    }
+
+    private fun renovarNoPainel(
+        cliente: Cliente,
+        apiId: Long,
+        token: String,
+        referencia: ReferenciaCliente
+    ) {
+        val dialogo = criarDialogProgresso("Renovando ${cliente.nome} (+1 mês)...")
+        dialogo.show()
+
+        executor.execute {
+            val resultado = WarezApiClient.estenderCliente(token, apiId, months = 1)
+            runOnUiThread {
+                if (!atividadeAtiva()) return@runOnUiThread
+                try {
+                    dialogo.dismiss()
+                } catch (_: Exception) {
+                }
+
+                when (resultado) {
+                    is ApiResult.Success -> {
+                        val dados = resultado.data
+                        val clientes = carregarClientes()
+                        val cli = clientes.find {
+                            (it.apiId != null && it.apiId == apiId) ||
+                                it.nome.equals(cliente.nome, ignoreCase = true)
+                        }
+                        if (cli != null) {
+                            if (dados.expDate.isNotEmpty()) {
+                                cli.expDate = dados.expDate
+                                val novoCal = VencimentoUtils.parseIsoParaCalendar(dados.expDate)
+                                if (novoCal != null) {
+                                    cli.dia = novoCal.get(Calendar.DAY_OF_MONTH)
+                                }
+                            }
+                            if (dados.status != null) {
+                                cli.statusApi = dados.status
+                            }
+                            salvarClientes(clientes)
+                            referencia.apiId = cli.apiId
+                            referencia.nome = cli.nome
+                        }
+                        Toast.makeText(this, "${cliente.nome} renovado por +1 mês!", Toast.LENGTH_LONG).show()
+                        mostrarDetalhesClientePorReferencia(referencia)
+                    }
+                    is ApiResult.Error -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("Erro ao renovar")
+                            .setMessage(resultado.message)
+                            .setPositiveButton("OK", null)
+                            .show()
+                    }
+                }
+            }
+        }
+    }
+
+
+    private fun abrirSeletorUltimoMesPago(cliente: Cliente, referencia: ReferenciaCliente) {
         val opcoesLegiveis = mutableListOf<String>()
         val chavesAnoMes = mutableListOf<String>()
 
@@ -1064,13 +1385,16 @@ class MainActivity : Activity() {
             .setItems(opcoesLegiveis.toTypedArray()) { _, qual ->
                 val chaveEscolhida = chavesAnoMes[qual]
                 val clientes = carregarClientes()
-                val cli = clientes.find { it.nome == cliente.nome }
+                val cli = clientes.find {
+                    (cliente.apiId != null && it.apiId == cliente.apiId) ||
+                        it.nome.equals(cliente.nome, ignoreCase = true)
+                }
                 if (cli != null) {
                     cli.ultimoMesPago = chaveEscolhida
                     salvarClientes(clientes)
-                    cliente.ultimoMesPago = chaveEscolhida
-                    Toast.makeText(this, "Salvo: ${opcoesLegiveis[qual]}", Toast.LENGTH_SHORT).show()
-                    mostrarDetalhesCliente(cliente)
+                    val avisoApi = if (cli.temExpDateValida()) " (vencimento segue exp_date do painel)" else ""
+                    Toast.makeText(this, "Salvo: ${opcoesLegiveis[qual]}$avisoApi", Toast.LENGTH_SHORT).show()
+                    mostrarDetalhesClientePorReferencia(referencia)
                 }
             }
             .setNegativeButton("CANCELAR", null)
@@ -1109,7 +1433,10 @@ class MainActivity : Activity() {
             .setNegativeButton("CANCELAR", null)
             .setPositiveButton("EXCLUIR") { _, _ ->
                 val clientes = carregarClientes()
-                clientes.removeAll { it.nome == cliente.nome }
+                clientes.removeAll {
+                    (cliente.apiId != null && it.apiId == cliente.apiId) ||
+                        it.nome.equals(cliente.nome, ignoreCase = true)
+                }
                 salvarClientes(clientes)
                 voltarTela()
             }
